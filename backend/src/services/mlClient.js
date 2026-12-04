@@ -78,7 +78,7 @@ const mlClient = {
    */
   runPipeline: async (materials) => {
     try {
-      const response = await axios.post(`${mlBaseUrl}/pipeline/run`, materials, { timeout: 120000 });
+      const response = await axios.post(`${mlBaseUrl}/pipeline/run`, materials, { timeout: 600000 });
       return response.data;
     } catch (err) {
       console.error('ML pipeline run error:', err.message);

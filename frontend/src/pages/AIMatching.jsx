@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Cpu, RefreshCw, CheckCircle, Play, AlertCircle, ArrowRight } from 'lucide-react';
-import { runMatching } from '../services/api';
+import { startMatchingJob, getMatchingJobStatus } from '../services/api';
 
 const AIMatching = () => {
   const navigate = useNavigate();
   const [running, setRunning] = useState(false);
   const [currentStep, setCurrentStep] = useState(-1);
   const [resultSummary, setResultSummary] = useState(null);
+  const [progress, setProgress] = useState({ percentage: 0, stage: 'Preparing AI matching pipeline' });
 
   const pipelineSteps = [
     { title: 'Data Cleaning & Normalization', desc: 'Case lower translation, spelling corrections, and standardizing unit syntax (S.S. -> stainless steel, MM -> mm).' },
@@ -22,17 +23,43 @@ const AIMatching = () => {
     try {
       setRunning(true);
       setResultSummary(null);
-      
-      // Step-by-step visual animation helper
-      for (let i = 0; i < pipelineSteps.length; i++) {
-        setCurrentStep(i);
-        await new Promise(resolve => setTimeout(resolve, 800));
-      }
+      setProgress({ percentage: 0, stage: 'Starting matching job' });
 
-      // Execute backend endpoint
-      const res = await runMatching();
-      setResultSummary(res);
-      setCurrentStep(pipelineSteps.length);
+      const { jobId } = await startMatchingJob();
+      let finished = false;
+      let pollingFailures = 0;
+      while (!finished) {
+        let status;
+        try {
+          status = await getMatchingJobStatus(jobId);
+          pollingFailures = 0;
+        } catch (statusError) {
+          if (statusError.response?.status === 404) {
+            throw new Error('The matching job expired because the backend restarted. Start the pipeline again.');
+          }
+          pollingFailures += 1;
+          if (pollingFailures >= 10) {
+            throw new Error('The backend is unavailable while checking matching progress. Please restart the backend and try again.');
+          }
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          continue;
+        }
+        setProgress({ percentage: status.percentage, stage: status.stage });
+        setCurrentStep(Math.min(
+          pipelineSteps.length,
+          Math.floor((status.percentage / 100) * pipelineSteps.length)
+        ));
+
+        if (status.status === 'completed') {
+          setResultSummary(status.result);
+          setCurrentStep(pipelineSteps.length);
+          finished = true;
+        } else if (status.status === 'failed') {
+          throw new Error(status.error || 'Matching pipeline failed');
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+      }
     } catch (err) {
       alert('Error running matching pipeline: ' + err.message);
       setCurrentStep(-1);
@@ -77,6 +104,15 @@ const AIMatching = () => {
           <h3 className="card-title" style={{ fontSize: '1.05rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '12px', marginBottom: '20px' }}>
             Pipeline Execution Log
           </h3>
+          <div style={{ marginBottom: '20px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', color: '#334155', fontSize: '0.9rem' }}>
+              <strong>{progress.stage}</strong>
+              <strong>{progress.percentage}%</strong>
+            </div>
+            <div style={{ height: '10px', borderRadius: '5px', background: '#e2e8f0', overflow: 'hidden' }}>
+              <div style={{ width: `${progress.percentage}%`, height: '100%', background: '#2563eb', transition: 'width 0.4s ease' }} />
+            </div>
+          </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
             {pipelineSteps.map((step, idx) => {
@@ -119,7 +155,7 @@ const AIMatching = () => {
                 Pipeline Successfully Completed
               </h3>
               <p style={{ fontSize: '0.9rem', color: '#047857', marginBottom: '16px' }}>
-                Processed <strong>{resultSummary.processedCount}</strong> inventory specifications. Generated <strong>{resultSummary.matchesFound}</strong> standardizing candidate pairs under pending status for review.
+                Processed <strong>{resultSummary.processedCount}</strong> inventory specifications. Generated <strong>{resultSummary.matchesFound}</strong> candidates and automatically validated <strong>{resultSummary.autoApprovedCount || 0}</strong> high-confidence matches for clustering.
               </p>
               
               <div style={{ display: 'flex', gap: '12px' }}>

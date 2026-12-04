@@ -41,3 +41,7 @@ services:
         sync: false
       - key: DB_NAME
         sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false

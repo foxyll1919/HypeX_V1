@@ -54,6 +54,16 @@ export const runMatching = async () => {
   return response.data;
 };
 
+export const startMatchingJob = async () => {
+  const response = await api.post('/match/start');
+  return response.data;
+};
+
+export const getMatchingJobStatus = async (jobId) => {
+  const response = await api.get(`/match/status/${jobId}`);
+  return response.data;
+};
+
 export const approveMatch = async (id, comment, reviewer) => {
   const response = await api.post(`/matches/${id}/approve`, { comment, reviewer });
   return response.data;
@@ -134,6 +144,8 @@ export default {
   getUploadJobStatus,
   getMatches,
   runMatching,
+  startMatchingJob,
+  getMatchingJobStatus,
   approveMatch,
   rejectMatch,
   getClusters,

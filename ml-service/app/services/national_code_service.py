@@ -115,7 +115,12 @@ async def generate_national_material_codes(
             continue
             
         # Get material data for this cluster
-        cluster_materials = [materials_map[mid] for mid in cluster if mid in materials_map]
+        # JSON object keys arrive as strings, while cluster IDs are integers.
+        cluster_materials = [
+            materials_map.get(mid, materials_map.get(str(mid)))
+            for mid in cluster
+        ]
+        cluster_materials = [material for material in cluster_materials if material]
         if not cluster_materials:
             continue
         

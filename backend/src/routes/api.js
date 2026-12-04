@@ -4,8 +4,24 @@ const db = require('../config/db');
 const mlClient = require('../services/mlClient');
 const erpMock = require('../services/erpMock');
 
+const AUTO_REVIEW_CONFIDENCE_THRESHOLD = 0.60;
+
+function isAutoValidatedMatch(match) {
+  if (Number(match.confidence ?? match.final_score ?? 0) <= AUTO_REVIEW_CONFIDENCE_THRESHOLD) {
+    return false;
+  }
+
+  if (['DIFFERENT', 'INSUFFICIENT INFORMATION'].includes(match.result)) {
+    return false;
+  }
+
+  const comparison = match.comparison || {};
+  return !Object.values(comparison).some((value) => value === 'MISMATCH');
+}
+
 // In-memory job store for upload progress tracking
 const uploadJobs = new Map();
+const matchingJobs = new Map();
 
 // Helper to log audit trail
 async function logAudit(username, action, materialId, decision, comment) {
@@ -23,6 +39,26 @@ async function logAudit(username, action, materialId, decision, comment) {
 // Generate a simple job ID
 function generateJobId() {
   return `job_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+}
+
+function createMatchingJob() {
+  const jobId = generateJobId();
+  const job = {
+    jobId,
+    status: 'starting',
+    stage: 'Preparing AI matching pipeline',
+    percentage: 0,
+    startTime: Date.now(),
+    result: null,
+    error: null
+  };
+  matchingJobs.set(jobId, job);
+  return job;
+}
+
+function updateMatchingJob(jobId, updates) {
+  const job = matchingJobs.get(jobId);
+  if (job) Object.assign(job, updates);
 }
 
 // Initialize upload job
@@ -363,12 +399,13 @@ router.get('/upload/status/:jobId', async (req, res) => {
 });
 
 // 6. RUN AI matching pipeline
-router.post('/match', async (req, res) => {
+async function executeMatchingPipeline(updateProgress = () => {}) {
   try {
+    updateProgress(5, 'Loading materials and existing embeddings');
     // 1. Fetch all materials
     const materials = await db.all(`SELECT * FROM materials`);
     if (materials.length === 0) {
-      return res.json({ message: 'No materials loaded. Insert some or load the demo dataset first.' });
+      return { message: 'No materials loaded. Insert some or load the demo dataset first.' };
     }
 
     // 2. Fetch embeddings if they exist
@@ -409,9 +446,11 @@ router.post('/match', async (req, res) => {
     }));
 
     // 3. Call FastAPI pipeline run
+    updateProgress(10, `Running ML pipeline for ${materials.length} materials`);
     const pipelineRes = await mlClient.runPipeline(pipelineInput);
     
     // 4. Update local DB materials with normalized text & extracted features
+    updateProgress(70, 'Saving normalized attributes and embeddings');
     for (const pm of pipelineRes.processed_materials) {
       await db.run(
         `UPDATE materials SET 
@@ -449,6 +488,8 @@ router.post('/match', async (req, res) => {
     await db.run(`DELETE FROM matches WHERE status = 'PENDING'`);
     
     let matchesCount = 0;
+    let autoApprovedCount = 0;
+    updateProgress(82, 'Validating AI match candidates');
     for (const match of pipelineRes.matches) {
       // Verify match doesn't exist under active review
       const existing = await db.get(
@@ -459,32 +500,81 @@ router.post('/match', async (req, res) => {
       );
       if (existing) continue;
 
+      const autoValidated = isAutoValidatedMatch(match);
+      const status = autoValidated ? 'APPROVED' : 'PENDING';
+
       await db.run(
         `INSERT INTO matches (
           material_a_id, material_b_id, semantic_score, technical_score, 
           final_score, result, reason, comparison, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           match.material_a_id, match.material_b_id, match.semantic_score,
           match.technical_score, match.final_score, match.result, match.reason,
-          JSON.stringify(match.comparison)
+          JSON.stringify(match.comparison), status
         ]
       );
       matchesCount++;
+      if (autoValidated) autoApprovedCount++;
     }
+
+    // Carry only auto-validated matches into clusters and national codes.
+    updateProgress(92, 'Building validated clusters and national codes');
+    await updateClustersAndNationalCodes();
 
     // Audit trace
     await logAudit('system', 'Normalize', null, 'SUCCESS', 'Executed text cleanup and attribute extraction.');
     await logAudit('system', 'Match', null, 'SUCCESS', `Run matching comparison pipeline. Generated ${matchesCount} candidates.`);
+    await logAudit('system', 'Auto Review', null, 'SUCCESS', `Automatically validated ${autoApprovedCount} matches above ${AUTO_REVIEW_CONFIDENCE_THRESHOLD * 100}% confidence.`);
 
-    res.json({ 
+    return {
       message: 'AI Matching completed successfully.',
       processedCount: pipelineRes.processed_materials.length,
-      matchesFound: matchesCount
-    });
+      matchesFound: matchesCount,
+      autoApprovedCount
+    };
+  } catch (err) {
+    throw err;
+  }
+}
+
+router.post('/match', async (req, res) => {
+  try {
+    res.json(await executeMatchingPipeline());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+router.post('/match/start', (req, res) => {
+  const job = createMatchingJob();
+  executeMatchingPipeline((percentage, stage) => {
+    updateMatchingJob(job.jobId, { percentage, stage, status: 'running' });
+  }).then((result) => {
+    updateMatchingJob(job.jobId, {
+      status: 'completed',
+      percentage: 100,
+      stage: 'AI matching pipeline completed',
+      result,
+      endTime: Date.now()
+    });
+  }).catch((err) => {
+    console.error('AI matching job failed:', err.message);
+    updateMatchingJob(job.jobId, {
+      status: 'failed',
+      stage: 'AI matching pipeline failed',
+      error: err.message,
+      endTime: Date.now()
+    });
+  });
+
+  res.status(202).json({ jobId: job.jobId, status: job.status, percentage: job.percentage });
+});
+
+router.get('/match/status/:jobId', (req, res) => {
+  const job = matchingJobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: 'Matching job not found' });
+  res.json(job);
 });
 
 // 7. GET matching candidates
@@ -525,12 +615,24 @@ router.get('/matches', async (req, res) => {
 // Helper function to re-evaluate clusters using Disjoint-Set union-find
 async function updateClustersAndNationalCodes() {
   // 1. Gathers all active material IDs
-  const mats = await db.all(`SELECT * FROM materials`);
-  const materialIds = mats.map(m => m.id);
-  
   // 2. Gathers approved match edges
   const approvedMatches = await db.all(`SELECT material_a_id, material_b_id FROM matches WHERE status = 'APPROVED'`);
   const edges = approvedMatches.map(e => [e.material_a_id, e.material_b_id]);
+  const validatedMaterialIds = [...new Set(edges.flat())];
+  const mats = validatedMaterialIds.length > 0
+    ? await db.all(`SELECT * FROM materials WHERE id IN (${validatedMaterialIds.map(() => '?').join(',')})`, validatedMaterialIds)
+    : [];
+  const materialIds = mats.map(m => m.id);
+
+  if (validatedMaterialIds.length === 0) {
+    await db.run(`DELETE FROM cluster_members`);
+    await db.run(`DELETE FROM mappings`);
+    await db.run(`DELETE FROM clusters`);
+    await db.run(`DELETE FROM national_codes`);
+    await db.run(`UPDATE materials SET national_code = NULL WHERE national_code IS NOT NULL`);
+    console.log('No validated matches available; cleared clusters and national codes.');
+    return;
+  }
   
   // 3. Cluster using Python Union-Find Service
   let clusterGroups = [];
@@ -1048,7 +1150,7 @@ router.get('/mappings', async (req, res) => {
                mat.unit_of_measurement, mat.classification, mat.national_code,
                mat.thread_size, mat.thread_length, mat.thread_length_unit,
                c.standard_description as canonical_description, c.category,
-               cl.id as cluster_id
+               cl.cluster_id as cluster_id
         FROM mappings m
         JOIN materials mat ON m.material_id = mat.id
         JOIN national_codes c ON m.national_code = c.code
